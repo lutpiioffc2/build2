@@ -1,0 +1,320 @@
+name: Build APK (Flutter / raylib / Godot / Unity)
+run-name: Build ${{ github.event.inputs.jobId }}
+
+# Payload (JSON) yang dikirim bot lewat workflow_dispatch:
+#   engine        : flutter (default) | raylib | godot | unity
+#   mode          : zip (default) | url   (url = web2apk, khusus flutter)
+#   url           : link zip project (atau URL website kalau mode url)
+#   buildType     : release (default) | debug
+#   appName, iconUrl : khusus web2apk
+#   preset        : nama export preset Godot (default "Android")
+#   godotVersion  : versi Godot 4.x (default "4.3")
+#
+# Secrets opsional:
+#   KEYSTORE_B64, KEYSTORE_PASS, KEY_ALIAS, KEY_PASS : signing release
+#   UNITY_LICENSE (isi file .ulf) / UNITY_SERIAL, UNITY_EMAIL, UNITY_PASSWORD : khusus Unity
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        required: true
+      userId:
+        required: false
+        default: "0"
+      payload:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse payload
+        id: p
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        run: |
+          printf '%s' "$PAYLOAD" > payload.json
+          jq -e . payload.json > /dev/null || { echo "::error::payload bukan JSON valid"; exit 1; }
+          get() { jq -r --arg d "$2" ".$1 // \$d" payload.json | tr -d '\r\n'; }
+
+          ENGINE=$(get engine flutter)
+          case "$ENGINE" in
+            flutter|raylib|godot|unity) ;;
+            *) echo "::error::engine '$ENGINE' tidak dikenal"; exit 1;;
+          esac
+
+          MODE=$(get mode zip)
+          URL=$(get url "")
+          case "$URL" in
+            https://*) ;;
+            *) echo "::error::url harus diawali https://"; exit 1;;
+          esac
+          if [ "$MODE" = "url" ] && [ "$ENGINE" != "flutter" ]; then
+            echo "::error::mode url (web2apk) hanya untuk engine flutter"; exit 1
+          fi
+
+          BT=$(get buildType release)
+          [ "$BT" = "debug" ] || BT=release
+
+          GV=$(get godotVersion 4.3)
+          if ! echo "$GV" | grep -Eq '^4\.[0-9]+(\.[0-9]+)?$'; then
+            echo "::error::godotVersion harus 4.x (contoh 4.3)"; exit 1
+          fi
+
+          {
+            echo "engine=$ENGINE"
+            echo "mode=$MODE"
+            echo "url=$URL"
+            echo "buildType=$BT"
+            echo "appName=$(get appName MyApp)"
+            echo "iconUrl=$(get iconUrl "")"
+            echo "preset=$(get preset Android)"
+            echo "godotVersion=$GV"
+          } >> "$GITHUB_OUTPUT"
+
+      # Unity image sangat besar, kosongkan disk dulu (Android SDK runner dibiarkan)
+      - name: Free disk space (Unity)
+        if: steps.p.outputs.engine == 'unity'
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Siapkan keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          DEBUG_KS="$RUNNER_TEMP/debug.keystore"
+          keytool -genkeypair -keystore "$DEBUG_KS" -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
+          {
+            echo "DEBUG_KS=$DEBUG_KS"
+            if [ -n "$KEYSTORE_B64" ]; then
+              echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+              echo "SIGN_KS=$RUNNER_TEMP/release.jks"
+              echo "SIGN_ALIAS=$KEY_ALIAS"
+              echo "SIGN_STORE_PASS=$KEYSTORE_PASS"
+              echo "SIGN_KEY_PASS=$KEY_PASS"
+            else
+              echo "SIGN_KS=$DEBUG_KS"
+              echo "SIGN_ALIAS=androiddebugkey"
+              echo "SIGN_STORE_PASS=android"
+              echo "SIGN_KEY_PASS=android"
+            fi
+          } >> "$GITHUB_ENV"
+
+      - name: Download & extract project
+        if: steps.p.outputs.mode == 'zip'
+        env:
+          ENGINE: ${{ steps.p.outputs.engine }}
+          URL: ${{ steps.p.outputs.url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # token hanya dikirim ke host GitHub
+          AUTH=()
+          case "$URL" in
+            https://api.github.com/*|https://github.com/*|https://codeload.github.com/*)
+              AUTH=(-H "Authorization: Bearer $GH_TOKEN");;
+          esac
+          curl -fsSL "${AUTH[@]}" -o src.zip "$URL"
+          mkdir extract
+          unzip -q src.zip -d extract
+
+          F=""
+          case "$ENGINE" in
+            flutter) F=$(find extract -maxdepth 3 -name pubspec.yaml -print -quit);;
+            godot)   F=$(find extract -maxdepth 3 -name project.godot -print -quit);;
+            unity)   F=$(find extract -maxdepth 4 -path '*/ProjectSettings/ProjectVersion.txt' -print -quit);;
+            raylib)  F=$(find extract -maxdepth 4 \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) -print -quit);;
+          esac
+          if [ -z "$F" ]; then
+            echo "::error::Project $ENGINE tidak ditemukan di dalam zip (cek struktur project)"; exit 1
+          fi
+          ROOT=$(dirname "$F")
+          if [ "$ENGINE" = "unity" ]; then ROOT=$(dirname "$ROOT"); fi
+          mv "$ROOT" work
+
+      # ---------------------------------------------------------------- FLUTTER
+      - name: Siapkan project web2apk
+        if: steps.p.outputs.mode == 'url'
+        env:
+          URL: ${{ steps.p.outputs.url }}
+          APP_NAME: ${{ steps.p.outputs.appName }}
+          ICON_URL: ${{ steps.p.outputs.iconUrl }}
+        run: |
+          esc() { printf '%s' "$1" | sed -e 's/[\/&|\\]/\\&/g'; }
+          cp -r template work
+          sed -i "s|WEB_URL|$(esc "$URL")|g" work/lib/config.dart
+          sed -i "s|APP_NAME|$(esc "$APP_NAME")|g" work/lib/config.dart
+          sed -i "s|android:label=\"[^\"]*\"|android:label=\"$(esc "$APP_NAME")\"|" work/android/app/src/main/AndroidManifest.xml
+          if [ -n "$ICON_URL" ]; then
+            mkdir -p work/assets
+            curl -fsSL -o work/assets/icon.png "$ICON_URL"
+          fi
+
+      - name: Setup Flutter
+        if: steps.p.outputs.engine == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: true
+
+      - name: Build APK (Flutter)
+        if: steps.p.outputs.engine == 'flutter'
+        working-directory: work
+        env:
+          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
+        run: |
+          flutter pub get
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            flutter build apk --debug
+            echo "APK_PATH=$PWD/build/app/outputs/flutter-apk/app-debug.apk" >> "$GITHUB_ENV"
+          else
+            flutter build apk --release --target-platform android-arm64
+            echo "APK_PATH=$PWD/build/app/outputs/flutter-apk/app-release.apk" >> "$GITHUB_ENV"
+          fi
+
+      # ----------------------------------------------------------------- RAYLIB
+      # Project raylib harus sudah berupa project Android Gradle (ada gradlew / settings.gradle)
+      - name: Build APK (raylib)
+        if: steps.p.outputs.engine == 'raylib'
+        working-directory: work
+        env:
+          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          if [ -f gradlew ]; then chmod +x gradlew; GR=./gradlew; else GR=gradle; fi
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            $GR --no-daemon assembleDebug
+          else
+            $GR --no-daemon assembleRelease
+          fi
+          APK=$(find . -path "*/build/outputs/apk/*" -path "*/$BUILD_TYPE/*" -name "*.apk" -not -path "*androidTest*" -print -quit)
+          if [ -z "$APK" ]; then echo "::error::APK gradle tidak ditemukan"; exit 1; fi
+          echo "APK_PATH=$PWD/${APK#./}" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------ GODOT
+      # Project harus punya export_presets.cfg dengan preset Android
+      - name: Install Godot + export templates
+        if: steps.p.outputs.engine == 'godot'
+        env:
+          GV: ${{ steps.p.outputs.godotVersion }}
+        run: |
+          TAG="${GV}-stable"
+          BASE="https://github.com/godotengine/godot/releases/download/${TAG}"
+          curl -fsSL -o godot.zip "$BASE/Godot_v${TAG}_linux.x86_64.zip"
+          curl -fsSL -o tpl.tpz "$BASE/Godot_v${TAG}_export_templates.tpz"
+          unzip -q godot.zip -d godot_bin
+          sudo install -m 755 "godot_bin/Godot_v${TAG}_linux.x86_64" /usr/local/bin/godot
+          TPL_DIR="$HOME/.local/share/godot/export_templates/${GV}.stable"
+          mkdir -p "$TPL_DIR"
+          unzip -q tpl.tpz -d tpl
+          mv tpl/templates/* "$TPL_DIR/"
+
+          MM=$(echo "$GV" | cut -d. -f1,2)
+          mkdir -p "$HOME/.config/godot"
+          for f in "editor_settings-4.tres" "editor_settings-${MM}.tres"; do
+            cat > "$HOME/.config/godot/$f" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "$DEBUG_KS"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+
+      - name: Build APK (Godot)
+        if: steps.p.outputs.engine == 'godot'
+        env:
+          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
+          PRESET: ${{ steps.p.outputs.preset }}
+        run: |
+          if [ ! -f work/export_presets.cfg ]; then
+            echo "::error::export_presets.cfg tidak ada. Buat preset Android di Godot lalu commit file itu."; exit 1
+          fi
+          mkdir -p godot_out
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$SIGN_KS"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_USER="$SIGN_ALIAS"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD="$SIGN_STORE_PASS"
+          timeout 300 godot --headless --path work --import || true
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            godot --headless --path work --export-debug "$PRESET" "$PWD/godot_out/app.apk"
+          else
+            godot --headless --path work --export-release "$PRESET" "$PWD/godot_out/app.apk"
+          fi
+          if [ ! -f godot_out/app.apk ]; then echo "::error::Export Godot gagal, cek log di atas"; exit 1; fi
+          echo "APK_PATH=$PWD/godot_out/app.apk" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------ UNITY
+      - name: Build APK (Unity)
+        if: steps.p.outputs.engine == 'unity'
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: work
+          unityVersion: auto
+          targetPlatform: Android
+          androidExportType: androidPackage
+          buildName: app
+          buildsPath: build
+          versioning: None
+          allowDirtyBuild: true
+
+      - name: Ambil APK Unity
+        if: steps.p.outputs.engine == 'unity'
+        run: |
+          APK=$(find . -path '*/Android/*.apk' -print -quit)
+          if [ -z "$APK" ]; then echo "::error::APK Unity tidak ditemukan"; exit 1; fi
+          echo "APK_PATH=$PWD/${APK#./}" >> "$GITHUB_ENV"
+
+      # ----------------------------------------------------------------- OUTPUT
+      - name: Siapkan output
+        env:
+          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
+        run: |
+          if [ ! -f "$APK_PATH" ]; then echo "::error::APK hasil build tidak ditemukan"; exit 1; fi
+          mkdir -p out
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            cp "$APK_PATH" out/app.apk
+          else
+            BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+            "$BT/zipalign" -p -f 4 "$APK_PATH" aligned.apk
+            "$BT/apksigner" sign --ks "$SIGN_KS" --ks-key-alias "$SIGN_ALIAS" \
+              --ks-pass env:SIGN_STORE_PASS --key-pass env:SIGN_KEY_PASS \
+              --out out/app.apk aligned.apk
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: out/app.apk
+          retention-days: 1
+          
